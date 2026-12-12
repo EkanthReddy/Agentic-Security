@@ -33,6 +33,7 @@ async def process(tenant: str, event: SecurityEvent):
 
 
 async def run():
+    db.bootstrap_managed_database()
     redis=Redis.from_url(os.getenv("REDIS_URL","redis://localhost:6379/0"),decode_responses=True)
     while True:
         try:

@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 from uuid import uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Query
@@ -14,7 +15,7 @@ from redis.asyncio import Redis
 from . import db
 from .connectors import generate_seed
 from .detection import detect, DEFAULT_THRESHOLDS
-from .models import Decoy, EventBatch, ExecuteRequest, StatusUpdate
+from .models import Decoy, EventBatch, ExecuteRequest, SecurityEvent, Source, StatusUpdate
 from .playbooks import engine
 
 app = FastAPI(title="SENTINEL·X SaaS API", version="1.0.0")
@@ -30,6 +31,7 @@ async def startup():
     global redis_client
     if APP_ENV == "production" and (len(JWT_SECRET) < 32 or "local-" in JWT_SECRET or "change-this" in JWT_SECRET):
         raise RuntimeError("Set a unique JWT_SECRET of at least 32 characters in production")
+    db.bootstrap_managed_database()
     redis_client=Redis.from_url(os.getenv("REDIS_URL","redis://localhost:6379/0"),decode_responses=True)
     await redis_client.ping()
 
@@ -48,6 +50,15 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str
     password: str
+
+
+class IntegrationRequest(BaseModel):
+    provider: str = Field(pattern="^(entra|aws|okta|m365|edr)$")
+    label: str = Field(min_length=2, max_length=100)
+
+
+class WebhookBatch(BaseModel):
+    events: list[dict] = Field(min_length=1, max_length=500)
 
 
 def b64(data: bytes) -> str:
@@ -130,6 +141,52 @@ async def ingest(batch: EventBatch, authorization: str | None = Header(default=N
     for event in batch.events:
         await redis_client.xadd("sentinel:events",{"tenant_id":tenant,"payload":event.model_dump_json()})
     return {"accepted":len(batch.events),"queued":len(batch.events)}
+
+
+@app.get("/integrations")
+async def integrations(authorization: str | None = Header(default=None)):
+    return db.integration_list(tenant_scope(authorization))
+
+
+@app.post("/integrations")
+async def create_integration(body: IntegrationRequest, authorization: str | None = Header(default=None)):
+    tenant=tenant_scope(authorization)
+    integration_id=str(uuid4())
+    ingest_key="sx_live_"+secrets.token_urlsafe(32)
+    db.integration_create(tenant,integration_id,body.provider,body.label,hashlib.sha256(ingest_key.encode()).hexdigest())
+    return {"id":integration_id,"provider":body.provider,"label":body.label,"status":"awaiting_events",
+            "endpoint":f"/integrations/{integration_id}/events","ingest_key":ingest_key}
+
+
+@app.delete("/integrations/{integration_id}")
+async def delete_integration(integration_id: str, authorization: str | None = Header(default=None)):
+    if not db.integration_delete(tenant_scope(authorization),integration_id):
+        raise HTTPException(404,"Integration not found")
+    return {"deleted":True}
+
+
+@app.post("/integrations/{integration_id}/events")
+async def integration_events(integration_id: str, batch: WebhookBatch,
+                             x_sentinel_key: str | None = Header(default=None)):
+    if not x_sentinel_key or not x_sentinel_key.startswith("sx_live_"):
+        raise HTTPException(401,"Valid X-Sentinel-Key required")
+    record=db.resolve_integration_key(hashlib.sha256(x_sentinel_key.encode()).hexdigest())
+    if not record or record["id"] != integration_id:
+        raise HTTPException(401,"Invalid integration key")
+    provider=Source(record["provider"])
+    if not redis_client:
+        raise HTTPException(503,"Telemetry queue unavailable")
+    parsed=[]
+    for item in batch.events:
+        try:
+            event=SecurityEvent.model_validate({**item,"tenant_id":record["tenant_id"],"source":provider.value})
+        except Exception as exc:
+            raise HTTPException(422,"An event could not be normalized to the Sentinel·X event format") from exc
+        parsed.append(event)
+    for event in parsed:
+        await redis_client.xadd("sentinel:events",{"tenant_id":record["tenant_id"],"payload":event.model_dump_json()})
+    db.integration_seen(record["tenant_id"],integration_id)
+    return {"accepted":len(parsed),"queued":len(parsed)}
 
 
 @app.get("/events")

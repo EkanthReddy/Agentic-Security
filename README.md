@@ -11,6 +11,8 @@ Multi-tenant security monitoring SaaS starter with organization signup, tenant J
 
 The API documentation is at http://localhost:8000/docs. `/health` reports PostgreSQL and Redis status. PostgreSQL initializes a restricted `sentinel_app` role and forced row-level security policies; all tenant data transactions set the tenant scope inside the database transaction. The API role is not a superuser and cannot bypass RLS.
 
+For a GitHub-to-Railway deployment without Docker on your computer, follow [RAILWAY.md](RAILWAY.md).
+
 ## Services and data flow
 
 ```text
@@ -19,7 +21,15 @@ Browser -> React/Vite -> FastAPI -> PostgreSQL (RLS scoped by tenant_id)
                                                      -> alerts / decoys / audit
 ```
 
-Organizations and users are stored in PostgreSQL. User passwords are Argon2 hashes. Login returns an 8-hour HS256 JWT; the tenant ID and role come from the signed claims, never a caller-supplied tenant header. Event batches are validated against the signed tenant then queued on Redis Streams. The worker persists them, evaluates rolling 24-hour user sessions, stores alerts, and records automatic playbook runs. PostgreSQL has persistent Docker volume storage.
+Organizations and users are stored in PostgreSQL. User passwords are Argon2 hashes; the app role can insert user rows but can only resolve a login through a narrow email lookup function. Login returns an 8-hour HS256 JWT; the tenant ID and role come from the signed claims, never a caller-supplied tenant header. Event batches are validated against the signed tenant then queued on Redis Streams. The worker persists them, evaluates rolling 24-hour user sessions, stores alerts, and records automatic playbook runs. PostgreSQL has persistent Docker volume storage.
+
+## Plug-and-play source onboarding
+
+The Integrations screen is the source setup center. A workspace owner can create a separate receiver for Microsoft Entra ID, AWS CloudTrail, Okta, Microsoft 365, or an endpoint/SIEM relay. Sentinel·X returns a source-specific HTTPS endpoint and a one-time `X-Sentinel-Key`; only its SHA-256 hash is stored. The key resolves to a tenant and provider on the server, so the event sender does not need a user JWT and cannot choose another tenant. Deleting a connection revokes its key.
+
+Send batches as `{"events":[...]}` to the returned endpoint. Each event needs `event_id`, `ts` (UTC ISO-8601), `user`, `src_ip`, `action`, `resource`, and `result` (`success`, `failure`, or `denied`); `stage` is optional. Sentinel·X assigns the tenant and provider from the connection, validates the event, deduplicates by `(tenant_id,event_id)`, and queues it. The UI changes the connection from **Awaiting first events** to **Receiving events** after a batch arrives.
+
+This is a quick setup path through a common event receiver. It does not yet perform provider OAuth consent or install cloud-side forwarding rules automatically: the customer configures a provider webhook, EventBridge rule, SIEM, or small relay to forward normalized records. Native provider authorization wizards and field-mapping templates are the next connector layer. Never put the one-time key in source code; place it in the forwarding service's secret store and rotate it by deleting and recreating the connection.
 
 ## Detection and response
 
@@ -46,5 +56,11 @@ PB-01 runs automatically for critical alerts; PB-02 and PB-03 are automatic. PB-
 - `POST /playbooks/{id}/execute`, `GET /playbooks/runs`
 - `GET /metrics/overview`, `GET /exposure/findings`, `POST /demo/seed`
 - `GET /account/plan` (trial-ready tenant metadata; no billing processor wired yet)
+- `GET|POST /integrations`, `DELETE /integrations/{id}`, `POST /integrations/{id}/events` (plug-and-play normalized event receiver)
 
 OpenAPI: `/openapi.json`. Pytest suite: `cd backend && pytest`.
+
+## Presentation and user guide
+
+- [SENTINEL·X pitch deck](docs/SENTINELX_Pitch_Deck.pptx)
+- [SENTINEL·X platform usage guide](docs/SENTINELX_Platform_Usage_Guide.docx)

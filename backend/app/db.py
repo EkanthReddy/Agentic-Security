@@ -4,8 +4,11 @@ from datetime import datetime
 import json
 import os
 from uuid import uuid4
+from pathlib import Path
 
 import psycopg
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from argon2 import PasswordHasher
@@ -15,11 +18,69 @@ from .detection import DEFAULT_THRESHOLDS
 from .models import Alert, Decoy, SecurityEvent
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://sentinel_app:local-app-only@localhost:5432/sentinel")
+DB_ADMIN_URL = os.getenv("DB_ADMIN_URL")
+APP_DB_PASSWORD = os.getenv("APP_DB_PASSWORD")
 passwords = PasswordHasher()
 
 
 def connect():
     return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+
+def bootstrap_managed_database():
+    """Create the restricted RLS role and schema when deploying against managed Postgres.
+
+    DB_ADMIN_URL is only used during startup. Runtime queries then switch to sentinel_app.
+    Local Compose initializes the same schema through Postgres init scripts instead.
+    """
+    global DATABASE_URL
+    if not DB_ADMIN_URL:
+        return
+    if not APP_DB_PASSWORD:
+        raise RuntimeError("APP_DB_PASSWORD is required when DB_ADMIN_URL is configured")
+    schema_path=Path(__file__).resolve().parents[1]/"init"/"02-schema.sql"
+    schema=schema_path.read_text(encoding="utf-8")
+    with psycopg.connect(DB_ADMIN_URL) as admin:
+        with admin.transaction():
+            admin.execute("SELECT pg_advisory_xact_lock(7981202601)")
+            role_exists=admin.execute("SELECT 1 FROM pg_roles WHERE rolname='sentinel_app'").fetchone()
+            if role_exists:
+                admin.execute(sql.SQL("ALTER ROLE sentinel_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}")
+                              .format(sql.Literal(APP_DB_PASSWORD)))
+            else:
+                admin.execute(sql.SQL("CREATE ROLE sentinel_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}")
+                              .format(sql.Literal(APP_DB_PASSWORD)))
+            database_name=admin.execute("SELECT current_database() AS name").fetchone()["name"]
+            admin.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO sentinel_app").format(sql.Identifier(database_name)))
+            exists=admin.execute("SELECT to_regclass('public.tenants') IS NOT NULL AS ready").fetchone()["ready"]
+            if not exists:
+                admin.execute(schema,prepare=False)
+            # Apply the integration registry migration to existing managed databases too.
+            admin.execute("""
+                CREATE TABLE IF NOT EXISTS integrations (
+                  id text PRIMARY KEY, tenant_id text NOT NULL REFERENCES tenants(id),
+                  provider text NOT NULL, label text NOT NULL, key_hash text NOT NULL UNIQUE,
+                  status text NOT NULL DEFAULT 'awaiting_events', last_seen_at timestamptz,
+                  created_at timestamptz NOT NULL DEFAULT now()
+                );
+                ALTER TABLE integrations ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE integrations FORCE ROW LEVEL SECURITY;
+                DO $$ BEGIN
+                  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='integrations' AND policyname='tenant_isolation') THEN
+                    CREATE POLICY tenant_isolation ON integrations USING (tenant_id=current_setting('app.tenant_id',true)) WITH CHECK (tenant_id=current_setting('app.tenant_id',true));
+                  END IF;
+                END $$;
+                GRANT SELECT,INSERT,UPDATE,DELETE ON integrations TO sentinel_app;
+                CREATE OR REPLACE FUNCTION resolve_integration_key(p_hash text)
+                RETURNS TABLE(id text, tenant_id text, provider text)
+                LANGUAGE sql SECURITY DEFINER SET search_path=public,pg_temp SET row_security=off
+                AS $$ SELECT i.id,i.tenant_id,i.provider FROM integrations i WHERE i.key_hash=p_hash LIMIT 1 $$;
+                REVOKE ALL ON FUNCTION resolve_integration_key(text) FROM PUBLIC;
+                GRANT EXECUTE ON FUNCTION resolve_integration_key(text) TO sentinel_app;
+            """)
+    params=conninfo_to_dict(DB_ADMIN_URL)
+    params.update(user="sentinel_app",password=APP_DB_PASSWORD)
+    DATABASE_URL=make_conninfo(**params)
 
 
 @contextmanager
@@ -36,9 +97,7 @@ def register(name: str, email: str, password: str):
         conn.execute("INSERT INTO tenants(id,name) VALUES (%s,%s)", (tenant, name.strip()))
         conn.execute("INSERT INTO users(tenant_id,email,password_hash,role) VALUES (%s,%s,%s,'owner')",
                      (tenant, email.strip().lower(), passwords.hash(password)))
-    with tenant_db(tenant) as conn:
-        return conn.execute("SELECT id::text AS user_id,tenant_id,email,role FROM users WHERE lower(email)=lower(%s)",
-                            (email.strip(),)).fetchone()
+    return login(email,password)
 
 
 def login(email: str, password: str):
@@ -134,6 +193,32 @@ def decoy_save(decoy: Decoy):
 
 def decoy_delete(tenant: str, decoy_id: str):
     with tenant_db(tenant) as conn: return conn.execute("DELETE FROM decoys WHERE id=%s",(decoy_id,)).rowcount > 0
+
+
+def integration_list(tenant: str):
+    with tenant_db(tenant) as conn:
+        rows=conn.execute("SELECT id,provider,label,status,last_seen_at,created_at FROM integrations ORDER BY created_at DESC").fetchall()
+    return [{**r,"last_seen_at":r["last_seen_at"].isoformat() if r["last_seen_at"] else None,"created_at":r["created_at"].isoformat()} for r in rows]
+
+
+def integration_create(tenant: str, integration_id: str, provider: str, label: str, key_hash: str):
+    with tenant_db(tenant) as conn:
+        conn.execute("INSERT INTO integrations(id,tenant_id,provider,label,key_hash) VALUES(%s,%s,%s,%s,%s)",(integration_id,tenant,provider,label,key_hash))
+
+
+def integration_delete(tenant: str, integration_id: str):
+    with tenant_db(tenant) as conn:
+        return conn.execute("DELETE FROM integrations WHERE id=%s",(integration_id,)).rowcount > 0
+
+
+def resolve_integration_key(key_hash: str):
+    with connect() as conn:
+        return conn.execute("SELECT * FROM resolve_integration_key(%s)",(key_hash,)).fetchone()
+
+
+def integration_seen(tenant: str, integration_id: str):
+    with tenant_db(tenant) as conn:
+        conn.execute("UPDATE integrations SET status='connected',last_seen_at=now() WHERE id=%s",(integration_id,))
 
 
 def thresholds(tenant: str):
